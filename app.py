@@ -1,23 +1,302 @@
 import os
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, render_template_string
 
 app = Flask(__name__)
+
+# 預設測試排程（前 9 碼藥管顆數 + 後 4 碼時間 HHMM）
+current_schedule = "1000000001200"
 
 # 原本的首頁測試路由
 @app.route("/")
 def index():
     return jsonify({"status": "success", "message": "API running on Render!"})
 
-# 新增：接收 Arduino 分藥機連線請求的路由
+# 接收 Arduino 分藥機連線請求的路由
 @app.route("/getdata.php", methods=["GET"])
 def get_dispenser_schedule():
     uid = request.args.get("uid")
-    print(f">>> 收到分藥機連線，機器 UID: {uid}")
-    
-    # 測試排程：前 9 碼為藥管顆數 (第 1 管出 1 顆)，後 4 碼為時間 (例如 1200 代表 12:00)
-    # 若目前無排程可改成 return "NODATA"
-    test_schedule = "1000000001200"
-    return test_schedule
+    print(f">>> 收到分藥機連線，機器 UID: {uid}，回傳排程: {current_schedule}")
+    return current_schedule
+
+# 新增：更新目前排程的 API（供網頁或 App 呼叫）
+@app.route("/api/set_schedule", methods=["POST"])
+def set_schedule():
+    global current_schedule
+    data = request.get_json(silent=True) or {}
+    schedule_code = str(data.get("schedule", "")).strip()
+    if len(schedule_code) == 13 and schedule_code.isdigit():
+        current_schedule = schedule_code
+        return jsonify({"status": "success", "schedule": current_schedule})
+    return jsonify({"status": "error", "message": "排程必須為 13 碼數字"}), 400
+
+# 新增：藥單 QR Code 產生器網頁
+GENERATOR_HTML = """
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>智慧分藥機 QR Code 產生器</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
+      background: #f4f6f9;
+      margin: 0;
+      padding: 24px;
+      color: #222;
+    }
+    .container {
+      max-width: 520px;
+      margin: 0 auto;
+      background: #fff;
+      border-radius: 14px;
+      padding: 24px;
+      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.08);
+    }
+    h1 {
+      font-size: 20px;
+      margin: 0 0 16px;
+    }
+    .quick-btns {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+    .quick-btn {
+      background: #eef3ff;
+      color: #1d4ed8;
+      border: 1px solid #bfdbfe;
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .quick-btn:hover {
+      background: #dbeafe;
+    }
+    .field {
+      margin-bottom: 14px;
+    }
+    label {
+      display: block;
+      font-size: 14px;
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
+    input, select {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 10px 12px;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      font-size: 15px;
+    }
+    .row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    .actions {
+      display: flex;
+      gap: 10px;
+      margin-top: 18px;
+    }
+    button.primary {
+      flex: 1;
+      background: #2563eb;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 12px;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.secondary {
+      background: #0f766e;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 12px 14px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .qr-box {
+      margin-top: 22px;
+      padding-top: 18px;
+      border-top: 1px dashed #cbd5e1;
+      text-align: center;
+    }
+    #qrcode {
+      display: inline-block;
+      padding: 12px;
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+    }
+    .payload {
+      margin-top: 12px;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 10px;
+      font-family: monospace;
+      font-size: 13px;
+      text-align: left;
+      word-break: break-all;
+    }
+    .status {
+      margin-top: 10px;
+      font-size: 13px;
+      color: #0f766e;
+      min-height: 18px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>💊 藥單 QR Code 產生器</h1>
+
+    <label>常用藥品快捷鍵</label>
+    <div class="quick-btns">
+      <button type="button" class="quick-btn" onclick="fillPreset('降血壓藥', 1, 1, '08:00')">降血壓藥 (08:00)</button>
+      <button type="button" class="quick-btn" onclick="fillPreset('降血糖藥', 2, 1, '12:00')">降血糖藥 (12:00)</button>
+      <button type="button" class="quick-btn" onclick="fillPreset('普拿疼', 3, 1, '18:30')">普拿疼 (18:30)</button>
+      <button type="button" class="quick-btn" onclick="fillPreset('維他命B群', 4, 2, '09:00')">維他命B群 (09:00)</button>
+    </div>
+
+    <div class="field">
+      <label for="medName">藥品名稱</label>
+      <input id="medName" type="text" value="普拿疼" placeholder="例如：降血壓藥、普拿疼" />
+    </div>
+
+    <div class="row">
+      <div class="field">
+        <label for="tubeNum">藥管編號 (1~9)</label>
+        <select id="tubeNum">
+          <option value="1">第 1 管</option>
+          <option value="2">第 2 管</option>
+          <option value="3" selected>第 3 管</option>
+          <option value="4">第 4 管</option>
+          <option value="5">第 5 管</option>
+          <option value="6">第 6 管</option>
+          <option value="7">第 7 管</option>
+          <option value="8">第 8 管</option>
+          <option value="9">第 9 管</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="pillCount">每次顆數 (1~9)</label>
+        <select id="pillCount">
+          <option value="1" selected>1 顆</option>
+          <option value="2">2 顆</option>
+          <option value="3">3 顆</option>
+          <option value="4">4 顆</option>
+          <option value="5">5 顆</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="medTime">用藥時間</label>
+      <input id="medTime" type="time" value="12:00" />
+    </div>
+
+    <div class="actions">
+      <button type="button" class="primary" onclick="generateQR()">產生 QR Code</button>
+      <button type="button" class="secondary" onclick="syncToDispenser()">同步至分藥機排程</button>
+    </div>
+
+    <div class="qr-box">
+      <div id="qrcode"></div>
+      <div class="payload" id="jsonPreview"></div>
+      <div class="payload" id="codePreview"></div>
+      <div class="status" id="statusMsg"></div>
+    </div>
+  </div>
+
+  <script>
+    function fillPreset(name, tube, pills, time) {
+      document.getElementById("medName").value = name;
+      document.getElementById("tubeNum").value = String(tube);
+      document.getElementById("pillCount").value = String(pills);
+      document.getElementById("medTime").value = time;
+      generateQR();
+    }
+
+    function buildScheduleCode(tube, pills, timeStr) {
+      const tubes = ["0","0","0","0","0","0","0","0","0"];
+      const idx = parseInt(tube, 10) - 1;
+      if (idx >= 0 && idx < 9) {
+        tubes[idx] = String(pills);
+      }
+      const hhmm = (timeStr || "12:00").replace(":", "");
+      return tubes.join("") + hhmm.padEnd(4, "0").slice(0, 4);
+    }
+
+    function generateQR() {
+      const name = document.getElementById("medName").value.trim() || "未命名藥品";
+      const tube = parseInt(document.getElementById("tubeNum").value, 10);
+      const pills = parseInt(document.getElementById("pillCount").value, 10);
+      const timeVal = document.getElementById("medTime").value || "12:00";
+      const timeCode = timeVal.replace(":", "");
+      const schedule13 = buildScheduleCode(tube, pills, timeVal);
+
+      const payloadObj = {
+        name: name,
+        tube: tube,
+        pills: pills,
+        time: timeCode,
+        schedule: schedule13
+      };
+      const payloadStr = JSON.stringify(payloadObj);
+
+      const qrContainer = document.getElementById("qrcode");
+      qrContainer.innerHTML = "";
+      new QRCode(qrContainer, {
+        text: payloadStr,
+        width: 210,
+        height: 210
+      });
+
+      document.getElementById("jsonPreview").textContent = "QR 內容 (JSON): " + payloadStr;
+      document.getElementById("codePreview").textContent = "對應 13 碼排程: " + schedule13;
+      document.getElementById("statusMsg").textContent = "";
+    }
+
+    async function syncToDispenser() {
+      const tube = parseInt(document.getElementById("tubeNum").value, 10);
+      const pills = parseInt(document.getElementById("pillCount").value, 10);
+      const timeVal = document.getElementById("medTime").value || "12:00";
+      const schedule13 = buildScheduleCode(tube, pills, timeVal);
+
+      const res = await fetch("/api/set_schedule", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ schedule: schedule13 })
+      });
+      const data = await res.json();
+      const statusEl = document.getElementById("statusMsg");
+      if (res.ok && data.status === "success") {
+        statusEl.textContent = "✅ 已更新分藥機排程為：" + data.schedule;
+      } else {
+        statusEl.textContent = "❌ 更新失敗：" + (data.message || "未知錯誤");
+      }
+    }
+
+    generateQR();
+  </script>
+</body>
+</html>
+"""
+
+@app.route("/generator")
+def generator_page():
+    return render_template_string(GENERATOR_HTML)
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
