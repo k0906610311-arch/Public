@@ -2,6 +2,7 @@ import base64
 from io import BytesIO
 import json
 import os
+import re
 from flask import Flask, jsonify, render_template_string, request
 
 try:
@@ -11,7 +12,49 @@ except ImportError:
 
 app = Flask(__name__)
 
+# 依機台 UID 儲存排程列表，例如: {"SMD-1ff1193": ["1000000000800", ...]}
+schedules_by_uid: dict[str, list[str]] = {}
 current_schedule = "1000000001200"
+
+
+def extract_13_code_list(raw_value) -> list[str]:
+    """從字串或清單中擷取合法的 13 碼數字排程（最多 6 筆）。"""
+    if raw_value is None:
+        return []
+
+    items: list[str] = []
+    if isinstance(raw_value, list):
+        for entry in raw_value:
+            items.extend(re.findall(r"\d{13}", str(entry)))
+    else:
+        text = str(raw_value).strip()
+        if not text or text.upper() == "NODATA":
+            return []
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+                return extract_13_code_list(parsed)
+            except Exception:
+                pass
+        items.extend(re.findall(r"\d{13}", text))
+
+    return items[:6]
+
+
+def get_param(names: list[str], default: str = "") -> str:
+    """同時相容 JSON body、form 表單與 query string 參數。"""
+    json_data = request.get_json(silent=True)
+    if isinstance(json_data, dict):
+        for name in names:
+            if name in json_data and json_data[name] is not None:
+                return str(json_data[name]).strip()
+
+    for name in names:
+        val = request.values.get(name)
+        if val is not None:
+            return str(val).strip()
+
+    return default
 
 
 def build_schedule_code(tube: int, pills: int, time_hhmm: str) -> str:
@@ -46,11 +89,60 @@ def index():
     return jsonify({"status": "success", "message": "API running on Render!"})
 
 
+@app.route("/savedata.php", methods=["GET", "POST"])
+def save_dispenser_schedule():
+    global current_schedule
+
+    uid = get_param(["uid", "device_id", "buid", "id"])
+    raw_sched = get_param(["data", "schedule", "schedules", "value", "payload"])
+
+    # 若未指定欄位名稱，嘗試從 raw body 抓 13 碼數字
+    if not raw_sched and request.data:
+        raw_sched = request.data.decode("utf-8", errors="ignore")
+
+    if not uid:
+        return jsonify({"status": "error", "message": "缺少 uid"}), 400
+
+    codes = extract_13_code_list(raw_sched)
+    if codes:
+        schedules_by_uid[uid] = codes
+        current_schedule = codes[0]
+        print(f">>> 儲存排程成功 UID: {uid} -> {','.join(codes)}")
+        return jsonify({
+            "status": "success",
+            "uid": uid,
+            "count": len(codes),
+            "schedules": codes,
+            "data": ",".join(codes),
+        })
+
+    # 若傳入空值或 CLEAR，清除該 uid 的排程
+    schedules_by_uid.pop(uid, None)
+    print(f">>> 已清除 UID 排程: {uid}")
+    return jsonify({
+        "status": "success",
+        "uid": uid,
+        "count": 0,
+        "schedules": [],
+        "data": "NODATA",
+    })
+
+
 @app.route("/getdata.php", methods=["GET"])
 def get_dispenser_schedule():
-    uid = request.args.get("uid")
-    print(f">>> 收到分藥機連線，機器 UID: {uid}，回傳排程: {current_schedule}")
-    return current_schedule
+    uid = (request.args.get("uid") or "").strip()
+    if not uid:
+        print(">>> 收到 /getdata.php 請求但缺少 uid，回傳 NODATA")
+        return "NODATA", 200, {"Content-Type": "text/plain; charset=utf-8"}
+
+    codes = schedules_by_uid.get(uid, [])
+    if not codes:
+        print(f">>> 收到分藥機連線，機器 UID: {uid}，查無排程，回傳 NODATA")
+        return "NODATA", 200, {"Content-Type": "text/plain; charset=utf-8"}
+
+    result = ",".join(codes[:6])
+    print(f">>> 收到分藥機連線，機器 UID: {uid}，回傳排程: {result}")
+    return result, 200, {"Content-Type": "text/plain; charset=utf-8"}
 
 
 @app.route("/api/set_schedule", methods=["POST"])
@@ -58,8 +150,11 @@ def set_schedule():
     global current_schedule
     data = request.get_json(silent=True) or {}
     schedule_code = str(data.get("schedule", "")).strip()
+    uid = str(data.get("uid") or "").strip()
     if len(schedule_code) == 13 and schedule_code.isdigit():
         current_schedule = schedule_code
+        if uid:
+            schedules_by_uid[uid] = [schedule_code]
         return jsonify({"status": "success", "schedule": current_schedule})
     return jsonify({"status": "error", "message": "排程必須為 13 碼數字"}), 400
 
