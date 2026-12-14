@@ -10,7 +10,7 @@ try:
 except ImportError:
     qrcode = None
 
-app = Flask(_name_)
+app = Flask(__name__)
 
 # 依機台 UID 儲存排程列表，例如: {"SMD-1ff1193": ["1000000000800", ...]}
 schedules_by_uid: dict[str, list[str]] = {}
